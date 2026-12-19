@@ -1,0 +1,27 @@
+# Cargo build output and local Windows packages. Keep Cargo.lock for this app.
+/target/
+/dist/
+*.exe
+*.pdb
+*.ilk
+*.rs.bk
+
+# Local configuration, credentials and diagnostics
+.env
+.env.*
+!.env.example
+/.cargo/credentials
+/.cargo/credentials.toml
+/settings.json
+/BeauTranslator/settings.json
+*.log
+*.tmp
+*.dmp
+
+# Windows and local IDE state
+/.vs/
+/.idea/
+*.suo
+*.user
+Thumbs.db
+Desktop.ini
