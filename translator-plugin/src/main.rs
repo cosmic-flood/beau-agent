@@ -6,7 +6,7 @@ mod selection;
 mod view;
 mod worker;
 
-use codex::Language;
+use codex::{Language, Task};
 use models::{Catalog, Effort, EffortOptions, Model, Settings};
 use std::{
     ptr::{null, null_mut},
@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use view::{Action, Frame, Page, View};
+use view::{Action, Correction, Frame, Page, View};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -352,6 +352,7 @@ struct App {
     icon: HICON,
     tray: NOTIFYICONDATAW,
     view: View,
+    translation_scroll: i32,
     target: Language,
     settings: Settings,
     catalog: Catalog,
@@ -377,6 +378,7 @@ impl App {
             tray,
             frame: None,
             view: View::default(),
+            translation_scroll: 0,
             target: Language::default(),
             settings: Settings::load(),
             catalog: Catalog::new(),
@@ -403,7 +405,12 @@ impl App {
             self.gesture = Gesture::default();
         }
         self.view.page = page;
-        self.view.scroll = 0;
+        self.view.correction = Correction::Idle;
+        self.refresh_page(0);
+    }
+
+    fn refresh_page(&mut self, scroll: i32) {
+        self.view.scroll = scroll;
         self.view.tick = 0;
         self.view.copied = None;
         self.hover = None;
@@ -425,6 +432,7 @@ impl App {
             }
             self.frame = None;
             self.view.page = Page::Hidden;
+            self.view.correction = Correction::Idle;
             self.view.original = String::new();
         }
     }
@@ -507,6 +515,13 @@ impl App {
                 }
                 Response::Translated(Ok(text)) => self.show(Page::Result(text)),
                 Response::Translated(Err(msg)) => self.show(Page::Error(msg)),
+                Response::Corrected(result) => {
+                    self.view.correction = match result {
+                        Ok(text) => Correction::Ready(text),
+                        Err(msg) => Correction::Failed(msg),
+                    };
+                    self.refresh_page(0);
+                }
             }
         }
     }
@@ -520,16 +535,57 @@ impl App {
             )));
             return;
         }
+        self.show(Page::Working);
+        self.start_task(Task::Translate(self.view.target));
+    }
+
+    fn correct_english(&mut self) {
+        if !self.view.can_correct() {
+            return;
+        }
+        match self.view.correction {
+            Correction::Idle | Correction::Cached(_) => self.translation_scroll = self.view.scroll,
+            Correction::Failed(_) => {} // Retrying keeps the translation's scroll position.
+            Correction::Working | Correction::Ready(_) => return,
+        }
+        if let Correction::Cached(text) = std::mem::take(&mut self.view.correction) {
+            self.view.correction = Correction::Ready(text);
+        } else {
+            self.view.correction = Correction::Working;
+            self.start_task(Task::CorrectEnglish);
+        }
+        self.refresh_page(0);
+    }
+
+    fn back_to_translation(&mut self) {
+        self.view.correction = match std::mem::take(&mut self.view.correction) {
+            Correction::Ready(text) => Correction::Cached(text),
+            Correction::Working => {
+                self.stop.store(true, Ordering::Release);
+                Correction::Idle
+            }
+            _ => Correction::Idle,
+        };
+        self.refresh_page(self.translation_scroll);
+    }
+
+    fn start_task(&mut self, task: Task) {
+        // A cancelled correction can still return after a retry has started.
+        // Each response carries its own token so it can't replace the new result.
+        self.stop.store(true, Ordering::Release);
+        self.stop = Cancellation::default();
         let text = self.view.original.clone();
-        let lang = self.view.target;
         let model = self.view.model.clone();
         let effort = self.view.effort;
         let stop = self.stop.clone();
         let sender = self.worker.sender.clone();
-        self.show(Page::Working);
         thread::spawn(move || {
-            let result = codex::translate(&text, lang, model.as_ref(), effort, &stop);
-            sender.send(stop, Response::Translated(result));
+            let result = codex::run(&text, task, model.as_ref(), effort, &stop);
+            let response = match task {
+                Task::Translate(_) => Response::Translated(result),
+                Task::CorrectEnglish => Response::Corrected(result),
+            };
+            sender.send(stop, response);
         });
     }
 
@@ -603,7 +659,7 @@ impl App {
                     || self.shown.elapsed() > Duration::from_secs(8) && !self.inside(cursor())))
         {
             self.clear();
-        } else if matches!(self.view.page, Page::Working) {
+        } else if self.view.busy() {
             self.view.tick += 1;
             self.render();
         } else if self.hover.is_some() {
@@ -623,9 +679,11 @@ impl App {
             Action::Exit => unsafe { PostQuitMessage(0) },
             Action::Translate => self.translate(),
             Action::ChooseEffort => self.translate_once(),
+            Action::Correct => self.correct_english(),
+            Action::Back => self.back_to_translation(),
             Action::Copy => {
-                if let Page::Result(text) = &self.view.page {
-                    self.view.copied = Some(clipboard::copy_translation(self.hwnd, text).is_ok());
+                if let Some(text) = self.view.copy_text() {
+                    self.view.copied = Some(clipboard::copy_text(self.hwnd, text).is_ok());
                     self.render();
                 }
             }
@@ -813,7 +871,7 @@ impl App {
             }
         }
         // TrackPopupMenu runs a nested message loop which can consume READY.
-        if matches!(self.view.page, Page::Working) {
+        if self.view.busy() {
             self.receive();
         }
     }
@@ -866,11 +924,9 @@ impl App {
     }
 }
 
-#[test]
-#[ignore = "requires Windows GDI"]
-fn native_translation_survives_outside_input_until_cancel_or_close() {
-    // A message-only window never appears on the user's desktop. Redirect new
-    // captures to a test channel so a regression cannot copy any live selection.
+#[cfg(test)]
+fn test_window() -> App {
+    // A message-only window never appears on the user's desktop.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -889,7 +945,21 @@ fn native_translation_survives_outside_input_until_cancel_or_close() {
     };
     assert!(!hwnd.is_null());
     let icon = unsafe { LoadIconW(GetModuleHandleW(null()), 1usize as _) };
-    let mut app = App::new(hwnd, icon, NOTIFYICONDATAW::default(), true, true);
+    App::new(hwnd, icon, NOTIFYICONDATAW::default(), true, true)
+}
+
+#[cfg(test)]
+fn press(app: &mut App, action: Action) {
+    let button = app.frame.as_ref().unwrap().button_center(action);
+    app.clicked = app.hit(button);
+    app.click(button);
+}
+
+#[test]
+#[ignore = "requires Windows GDI"]
+fn native_translation_survives_outside_input_until_cancel_or_close() {
+    let mut app = test_window();
+    // Redirect new captures so a regression cannot copy any live selection.
     let (input, captured) = std::sync::mpsc::channel();
     app.worker.input = input;
     let outside = POINT {
@@ -923,11 +993,10 @@ fn native_translation_survives_outside_input_until_cancel_or_close() {
         assert!(app.frame.is_some());
     };
     let close = |app: &mut App| {
-        let button = app.frame.as_ref().unwrap().button_center(Action::Close);
-        app.clicked = app.hit(button);
-        app.click(button);
+        press(app, Action::Close);
         assert!(app.stop.load(Ordering::Acquire));
         assert!(matches!(app.view.page, Page::Hidden));
+        assert!(matches!(app.view.correction, Correction::Idle));
         assert!(app.view.original.is_empty());
         assert!(app.frame.is_none());
     };
@@ -944,6 +1013,35 @@ fn native_translation_survives_outside_input_until_cancel_or_close() {
     app.receive();
     interact_elsewhere(&mut app);
     assert!(matches!(&app.view.page, Page::Result(text) if text == "译文"));
+
+    // Simulate a correction without using the CLI. Clicks elsewhere must keep
+    // both the pending request and the corrected text on screen.
+    app.view.correction = Correction::Working;
+    app.refresh_page(0);
+    interact_elsewhere(&mut app);
+    let cancelled = app.stop.clone();
+    press(&mut app, Action::Back);
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(app.view.copy_text(), Some("译文"));
+    app.stop = Cancellation::default();
+    app.view.correction = Correction::Working;
+    app.worker
+        .sender
+        .send(app.stop.clone(), Response::Corrected(Ok("Sample.".into())));
+    app.worker
+        .sender
+        .send(cancelled, Response::Corrected(Err("Late error".into())));
+    app.receive();
+    interact_elsewhere(&mut app);
+    assert_eq!(app.view.copy_text(), Some("Sample."));
+    app.view.copied = Some(true);
+    press(&mut app, Action::Back);
+    assert_eq!(app.view.copied, None);
+    assert_eq!(app.view.copy_text(), Some("译文"));
+    let previous = app.stop.clone();
+    press(&mut app, Action::Correct);
+    assert_eq!(app.view.copy_text(), Some("Sample."));
+    assert!(std::sync::Arc::ptr_eq(&previous, &app.stop));
     close(&mut app);
 
     app.stop = Cancellation::default();
@@ -969,7 +1067,47 @@ fn native_translation_survives_outside_input_until_cancel_or_close() {
     assert!(matches!(app.view.page, Page::Hidden));
     app.worker.finish();
     unsafe {
-        DestroyWindow(hwnd);
+        DestroyWindow(app.hwnd);
+    }
+}
+
+#[test]
+#[ignore = "requires Windows GDI and sends one fixed sample to the signed-in Codex CLI"]
+fn real_correction_from_translation_popup() {
+    let mut app = test_window();
+    app.view.model = std::env::var("TRANSLATOR_TEST_MODEL")
+        .ok()
+        .map(|id| Model::parse(&id).unwrap());
+    app.view.effort = std::env::var("TRANSLATOR_TEST_EFFORT")
+        .ok()
+        .map(|id| Effort::parse(&id).unwrap());
+    app.view.original = "She go to school every day.".into();
+    let translation = "她每天都去上学。".repeat(80);
+    app.show(Page::Result(translation.clone()));
+    app.view.scroll = 55;
+    app.stop.store(true, Ordering::Release);
+    press(&mut app, Action::Correct);
+    assert!(matches!(app.view.correction, Correction::Working));
+    let start = Instant::now();
+    while app.view.busy() {
+        assert!(start.elapsed() < Duration::from_secs(100));
+        thread::sleep(Duration::from_millis(50));
+        app.receive();
+    }
+    if let Correction::Failed(message) = &app.view.correction {
+        panic!("{message}");
+    }
+    let english = app.view.copy_text().unwrap();
+    println!("{english}");
+    assert!(english.contains("She goes to school every day"));
+    assert_eq!(app.view.original, "She go to school every day.");
+    press(&mut app, Action::Back);
+    assert_eq!(app.view.copy_text(), Some(translation.as_str()));
+    assert_eq!(app.view.scroll, 55);
+    press(&mut app, Action::Close);
+    app.worker.finish();
+    unsafe {
+        DestroyWindow(app.hwnd);
     }
 }
 

@@ -31,6 +31,7 @@ pub struct Capture {
 pub enum Response {
     Captured(Result<String, String>),
     Translated(Result<String, String>),
+    Corrected(Result<String, String>),
 }
 
 #[derive(Clone)]

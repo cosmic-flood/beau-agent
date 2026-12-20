@@ -37,9 +37,21 @@ impl Page {
     }
 }
 
+// The translation stays in Page::Result while the user checks the source.
+#[derive(Default)]
+pub enum Correction {
+    #[default]
+    Idle,
+    Working,
+    Ready(String),
+    Cached(String),
+    Failed(String),
+}
+
 #[derive(Default)]
 pub struct View {
     pub page: Page,
+    pub correction: Correction,
     pub original: String,
     pub target: Language,
     pub model: Option<Model>,
@@ -52,6 +64,26 @@ pub struct View {
 }
 
 impl View {
+    pub fn busy(&self) -> bool {
+        matches!(self.page, Page::Working) || matches!(self.correction, Correction::Working)
+    }
+
+    pub fn can_correct(&self) -> bool {
+        matches!(self.page, Page::Result(_))
+            && self.original.bytes().any(|b| b.is_ascii_alphabetic())
+    }
+
+    pub fn copy_text(&self) -> Option<&str> {
+        let Page::Result(translation) = &self.page else {
+            return None;
+        };
+        match &self.correction {
+            Correction::Ready(text) => Some(text),
+            Correction::Idle | Correction::Cached(_) => Some(translation),
+            Correction::Working | Correction::Failed(_) => None,
+        }
+    }
+
     // Take a fresh snapshot at the start of each selection. The popup may
     // override the effort for this text without modifying the saved settings.
     pub fn prepare(&mut self, settings: &Settings, options: EffortOptions) {
@@ -65,6 +97,8 @@ impl View {
 pub enum Action {
     Translate,
     ChooseEffort,
+    Correct,
+    Back,
     Close,
     Exit,
     Copy,
@@ -217,6 +251,8 @@ impl Frame {
         let hovered = hover == Some(action);
         let (fill, ink) = if action == Action::Exit {
             (if hovered { 0xFCE0DD } else { 0xFFF1EF }, 0xA43830)
+        } else if action == Action::Correct {
+            (if hovered { 0x085446 } else { GREEN }, WHITE)
         } else if is_close {
             (if hovered { 0xDDE8E7 } else { 0xF1F5F5 }, MUTED)
         } else {
@@ -329,15 +365,16 @@ impl Frame {
         self.radius = 15;
         let has_source = !view.original.is_empty();
         let top = if has_source { 85 } else { 55 };
-        let msg = match &view.page {
-            Page::Result(text) | Page::Error(text) => text.as_str(),
-            _ => "",
+        let busy = view.busy();
+        let correcting = !matches!(view.correction, Correction::Idle | Correction::Cached(_));
+        let show_correct = !correcting && view.can_correct();
+        // Make space for model details above the three result actions.
+        let extra = if show_correct { 24 } else { 0 };
+        let (msg, error) = match (&view.page, &view.correction) {
+            (Page::Error(text), _) | (_, Correction::Failed(text)) => (text.as_str(), true),
+            _ => (view.copy_text().unwrap_or_default(), false),
         };
-        let size = if matches!(view.page, Page::Error(_)) {
-            14
-        } else {
-            16
-        };
+        let size = if error { 14 } else { 16 };
         let measure = self.text(
             msg,
             self.rect(0, 0, 322, 1),
@@ -348,18 +385,26 @@ impl Frame {
         );
         let visible = match view.page {
             Page::Help { .. } => 213,
-            Page::Working => 48,
-            _ => measure.clamp(30, (available - top - 92).clamp(35, 285)),
+            _ if busy => 48,
+            _ => measure.clamp(30, (available - top - 92 - extra).clamp(35, 285 - extra)),
         };
         self.max_scroll = (measure - visible).max(0);
         let footer = top + visible + 13;
-        self.h = footer + 57;
+        let button_y = footer + 12 + extra;
+        self.h = button_y + 45;
         self.shape(self.rect(0, 0, self.w, self.h), 0xCADBD8, 0);
         self.shape(self.rect(1, 1, self.w - 2, self.h - 2), WHITE, 14);
         self.icon(icon, 18, 15, 24);
-        let title = match view.page {
-            Page::Help { .. } => "划词翻译".into(),
-            Page::Error(_) => "未能翻译".into(),
+        let title = match (&view.page, &view.correction) {
+            (Page::Help { .. }, _) => "划词翻译".into(),
+            (Page::Error(_), _) => "未能翻译".into(),
+            (_, Correction::Failed(_)) => "未能纠正英文".into(),
+            (_, Correction::Ready(text))
+                if text.trim().lines().eq(view.original.trim().lines()) =>
+            {
+                "英文无需修改".into()
+            }
+            _ if correcting => "英文纠正".into(),
             _ => format!("自动识别   →   {}", view.target.label()),
         };
         self.text(&title, self.rect(51, 12, 176, 30), 14, true, INK, LINE);
@@ -373,7 +418,7 @@ impl Frame {
                 LINE | DT_RIGHT,
             );
         }
-        if !matches!(view.page, Page::Working) {
+        if !busy {
             self.button(self.rect(324, 14, 26, 26), Action::Close, "×", hover);
         }
         if has_source {
@@ -469,9 +514,13 @@ impl Frame {
                 );
                 (Action::Close, "收起到托盘")
             }
-            Page::Working => {
+            _ if busy => {
                 self.text(
-                    "Codex 正在翻译…",
+                    if correcting {
+                        "Codex 正在纠正英文…"
+                    } else {
+                        "Codex 正在翻译…"
+                    },
                     self.rect(18, top, 332, 24),
                     14,
                     true,
@@ -485,7 +534,11 @@ impl Frame {
                     0x0C987D,
                     0,
                 );
-                (Action::Close, "取消")
+                if correcting {
+                    (Action::Back, "取消纠正")
+                } else {
+                    (Action::Close, "取消")
+                }
             }
             _ => {
                 let offset = view.scroll.clamp(0, self.max_scroll);
@@ -498,11 +551,7 @@ impl Frame {
                         self.rect(18, top - offset, 322, measure + 10),
                         size,
                         false,
-                        if matches!(view.page, Page::Error(_)) {
-                            0x90420E
-                        } else {
-                            INK
-                        },
+                        if error { 0x90420E } else { INK },
                         WRAP,
                     );
                     RestoreDC(self.dc, -1);
@@ -514,6 +563,9 @@ impl Frame {
                     self.shape(self.rect(346, top + y, 3, thumb), 0x79B8AA, 0);
                 }
                 match view.page {
+                    _ if matches!(view.correction, Correction::Failed(_)) => {
+                        (Action::Correct, "重试纠正")
+                    }
                     Page::Error(_) if has_source => (Action::Translate, "重试"),
                     Page::Error(_) => (Action::Close, "知道了"),
                     _ => (
@@ -521,6 +573,7 @@ impl Frame {
                         match view.copied {
                             Some(true) => "已复制",
                             Some(false) => "重试复制",
+                            None if correcting => "复制英文",
                             None => "复制译文",
                         },
                     ),
@@ -530,47 +583,80 @@ impl Frame {
         self.shape(self.rect(18, footer, 332, 1), 0xE3ECEA, 0);
         if matches!(view.page, Page::Help { .. }) {
             self.button(
-                self.rect(18, footer + 12, 90, 32),
+                self.rect(18, button_y, 90, 32),
                 Action::Exit,
                 "退出应用",
                 hover,
             );
         } else {
-            let retranslate = has_source
+            let retranslate = !correcting
+                && has_source
                 && view.options.available()
                 && matches!(view.page, Page::Result(_) | Page::Error(_));
-            let width = if retranslate { 160 } else { 232 };
-            if retranslate {
+            let width = if correcting && !busy {
                 self.button(
-                    self.rect(186, footer + 12, 66, 32),
+                    self.rect(168, button_y, 84, 32),
+                    Action::Back,
+                    "返回译文",
+                    hover,
+                );
+                140
+            } else if retranslate {
+                self.button(
+                    self.rect(186, button_y, 66, 32),
                     Action::ChooseEffort,
                     "重译",
                     hover,
                 );
-            }
-            self.text(
-                detail,
-                self.rect(18, footer + 8, width, 20),
-                12,
-                true,
-                INK,
-                LINE,
-            );
+                160
+            } else {
+                234
+            };
             let caption = if view.effort.is_some() {
                 format!("推理强度 · {effort}")
             } else {
                 effort
             };
-            self.text(
-                &caption,
-                self.rect(18, footer + 28, width, 20),
-                12,
-                false,
-                MUTED,
-                LINE,
-            );
+            if show_correct {
+                self.text(
+                    &format!("{detail}   ·   {caption}"),
+                    self.rect(18, footer + 7, 332, 20),
+                    12,
+                    false,
+                    MUTED,
+                    LINE,
+                );
+                let label = if matches!(view.correction, Correction::Cached(_)) {
+                    "查看纠正"
+                } else {
+                    "Correct my English"
+                };
+                self.button(
+                    self.rect(18, button_y, width, 32),
+                    Action::Correct,
+                    label,
+                    hover,
+                );
+            } else {
+                self.text(
+                    detail,
+                    self.rect(18, footer + 8, width, 20),
+                    12,
+                    true,
+                    INK,
+                    LINE,
+                );
+                self.text(
+                    &caption,
+                    self.rect(18, footer + 28, width, 20),
+                    12,
+                    false,
+                    MUTED,
+                    LINE,
+                );
+            }
         }
-        self.button(self.rect(260, footer + 12, 90, 32), action, label, hover);
+        self.button(self.rect(260, button_y, 90, 32), action, label, hover);
     }
 
     pub fn hit(&self, pt: POINT) -> Option<Action> {
@@ -691,6 +777,33 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: usize, l:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn correction_only_applies_to_the_original_after_translation() {
+        let mut view = View {
+            original: "她每天都去上学。".into(),
+            page: Page::Result("She goes to school every day.".into()),
+            ..Default::default()
+        };
+        assert!(!view.can_correct());
+        view.original = "She go to school every day.".into();
+        view.page = Page::Working;
+        assert!(!view.can_correct());
+        view.page = Page::Result("她每天都去上学。".into());
+        assert!(view.can_correct());
+        assert_eq!(view.copy_text(), Some("她每天都去上学。"));
+        view.correction = Correction::Working;
+        assert!(view.busy());
+        assert_eq!(view.copy_text(), None);
+        view.correction = Correction::Failed("Retry".into());
+        assert!(!view.busy());
+        assert_eq!(view.copy_text(), None);
+        view.correction = Correction::Ready("She goes to school every day.".into());
+        assert_eq!(view.copy_text(), Some("She goes to school every day."));
+        view.correction = Correction::Cached("She goes to school every day.".into());
+        assert_eq!(view.copy_text(), Some("她每天都去上学。"));
+        assert_eq!(view.original, "She go to school every day.");
+    }
+
     #[test]
     fn only_a_translation_requires_explicit_dismissal() {
         assert!(Page::Working.requires_close());
@@ -839,6 +952,47 @@ mod tests {
             Some(Action::Copy)
         );
         assert_eq!(result.hit(POINT { x: 336, y: 28 }), Some(Action::Close));
+        assert_eq!(
+            result.hit(POINT {
+                x: 98,
+                y: result.h - 29
+            }),
+            Some(Action::Correct)
+        );
+        for dpi in [96, 120, 144, 192] {
+            for (state, actions) in [
+                (Correction::Working, vec![Action::Back]),
+                (
+                    Correction::Ready("She goes to school. ".repeat(120)),
+                    vec![Action::Close, Action::Back, Action::Copy],
+                ),
+                (
+                    Correction::Failed("Error".into()),
+                    vec![Action::Close, Action::Back, Action::Correct],
+                ),
+                (
+                    Correction::Cached("She goes to school.".into()),
+                    vec![
+                        Action::Close,
+                        Action::Correct,
+                        Action::ChooseEffort,
+                        Action::Copy,
+                    ],
+                ),
+            ] {
+                view.correction = state;
+                let frame = Frame::compose(icon, &view, None, dpi, 600);
+                assert!(frame.h <= 460);
+                assert_eq!(
+                    frame.max_scroll > 0,
+                    matches!(view.correction, Correction::Ready(_))
+                );
+                assert_eq!(frame.buttons.len(), actions.len());
+                for action in actions {
+                    assert_eq!(frame.hit(frame.button_center(action)), Some(action));
+                }
+            }
+        }
     }
 
     #[test]

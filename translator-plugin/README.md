@@ -1,8 +1,8 @@
 # Windows 划词翻译
 
-用 Rust 和 Windows 原生接口编写的托盘应用。在浏览器、编辑器或文档里选中文字，点击 **Translate**，就在原窗口旁边看译文。
+用 Rust 和 Windows 原生接口编写的托盘应用。在浏览器、编辑器或文档里选中文字，点击 **Translate**，就在原窗口旁边看译文。选中英文时，还可以在译文下方检查原句的语法和用词。
 
-<img src="assets/preview.png" width="368" alt="使用 gpt-6.2-sol 和 High 翻译段落，底部可以重译或复制译文">
+<img src="assets/preview.png" width="368" alt="译文浮窗的底部有 Correct my English、重译和复制译文三个按钮">
 
 ## 开始使用
 
@@ -15,6 +15,16 @@
 翻译浮窗打开期间，重新划词或按 **Ctrl + Alt + T** 不会替换当前内容。左键点击托盘图标会再次显示当前翻译，右键修改的模型、推理强度和目标语言会在下一段生效。尚未开始翻译时，点击别处或按 **Esc** 仍可收起 **Translate** 小按钮。
 
 默认译为简体中文。右键托盘图标可以切换至英文或关闭自动弹出。语言和自动弹出开关仅在本次运行期间生效。程序不修改开机启动项或浏览器配置。
+
+## 纠正英文
+
+选中英文并完成翻译后，点击译文左下角的 **Correct my English**。只要原文包含英文字母，按钮就会出现。程序会用本次翻译的模型和推理强度，再调用一次 Codex 检查**原文**的语法、拼写、标点和措辞，尽量保留原意和语气。
+
+<img src="assets/correction.png" width="368" alt="原句 She go to school every day. 纠正为 She goes to school every day.">
+
+- 点击 **复制英文** 可复制完整的纠正结果，原软件里的文字保持不变。结果与原文相同时，标题会显示 **英文无需修改**。
+- 点击 **返回译文** 会回到原来的阅读位置。再点 **查看纠正** 可直接查看上次的结果，无需再次调用 Codex。重译或关闭浮窗会清除本次纠正结果。
+- 等待时点 **取消纠正** 可以停止请求并返回译文。如果纠正失败，可以选择 **重试纠正** 或 **返回译文**。
 
 ## 退出或收起
 
@@ -49,7 +59,7 @@ codex login status
 
 如未登录，运行 `codex login`。程序支持 PATH 中的 `codex.exe`，也支持 Windows 上 npm 安装的 `@openai/codex`，后者需能找到 `node.exe`。更改 PATH 后请重启程序。
 
-翻译时，应用通过标准输入将选区交给 [Codex CLI 的非交互模式](https://developers.openai.com/codex/noninteractive/)。CLI 在单独的临时工作目录里使用只读沙箱、临时会话及已保存的登录状态，跳过用户配置，并关闭命令执行、联网搜索、插件等工具。调用默认会联网并使用你的 Codex 额度。应用不写翻译历史，不应选取或提交敏感信息。
+翻译或纠正英文时，应用通过标准输入将选区交给 [Codex CLI 的非交互模式](https://developers.openai.com/codex/noninteractive/)。CLI 在单独的临时工作目录里使用只读沙箱、临时会话及已保存的登录状态，跳过用户配置，并关闭命令执行、联网搜索、插件等工具。调用默认会联网并使用你的 Codex 额度。应用不记录翻译或纠正历史，不应选取或提交敏感信息。
 
 ## 选区和剪贴板
 
@@ -57,7 +67,7 @@ codex login status
 - 按快捷键时先直接读取选区。如果读不到，程序会备份剪贴板，向前台应用发送一次 `Ctrl + C`，只接受来自目标进程的新内容，再尝试恢复原剪贴板。如果其他进程抢先更新剪贴板，程序会放弃读取和恢复。
 - 备份总量上限为 32 MiB，支持常见文本、HTML、RTF、位图、PNG 和文件列表。专有格式和剪贴板历史无法保证还原。重要剪贴板内容请先另存。某些编辑器在没有选区时会复制当前行，按快捷键前请确认已选中文字。
 - 程序会跳过传统控制台和 Windows Terminal 主窗口的模拟复制，避免中断命令。图片、扫描件、部分远程桌面和高权限应用可能无法读取或复制文字。本版不含 OCR。
-- 单次上限为 8,000 个 UTF-16 代码单元，翻译等待上限为 90 秒。若快捷键已被占用，启动页会提示。
+- 单次上限为 8,000 个 UTF-16 代码单元，翻译和英文纠正每次最多等待 90 秒。若快捷键已被占用，启动页会提示。
 
 ## 从源码构建
 
@@ -78,10 +88,10 @@ cargo test --release --locked
 cargo test --release --locked native_ -- --ignored --test-threads=1
 ```
 
-以下可选测试会调用已登录的 Codex CLI 翻译一段关于火车到站的固定英文样文，并检查译文。可通过两个测试专用环境变量指定模型和推理强度。
+以下两项可选测试会调用已登录的 Codex CLI，分别翻译一段固定样文和纠正一个英文例句。可通过两个测试专用环境变量指定模型和推理强度。
 
 ```powershell
 $env:TRANSLATOR_TEST_MODEL = 'gpt-6.2-sol'
 $env:TRANSLATOR_TEST_EFFORT = 'high'
-cargo test --release --locked real_translation -- --ignored --nocapture
+cargo test --release --locked real_ -- --ignored --nocapture --test-threads=1
 ```

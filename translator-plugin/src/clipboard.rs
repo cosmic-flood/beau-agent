@@ -131,7 +131,7 @@ impl Clipboard {
     }
 }
 
-pub fn copy_translation(window: HWND, text: &str) -> Result<(), String> {
+pub fn copy_text(window: HWND, text: &str) -> Result<(), String> {
     let bytes = text
         .encode_utf16()
         .chain([0])
